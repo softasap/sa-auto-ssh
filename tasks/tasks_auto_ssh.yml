@@ -1,50 +1,169 @@
 ---
+# autossh persistent tunnel keeper.
+#
+# FIX vs legacy: the dead init-system detection (upstart probe) and the
+# upstart template are dropped — systemd units on systemd families, the
+# distro openrc service (conf.d tuned) on alpine. The unit file now also
+# carries the tunnel key (-i) and ssh hardening options, and systemd gets a
+# daemon-reload when a unit file changes (the legacy role forgot — new units
+# were invisible to systemd until something else reloaded).
 
-  - name: AUTOSSH | Install package
-    apt: pkg="autossh"
-    become: yes
+  - name: AUTOSSH | Install package (Debian/Ubuntu)
+    ansible.builtin.apt:
+      name: autossh
+      state: present
+    become: true
+    when: ansible_os_family == 'Debian'
     tags:
       - autossh
 
-  - name: AUTOSSH | Create dedicated user for user
-    user:
-      name: "{{  autossh_user }}"
-      generate_ssh_key: yes
-      ssh_key_bits: 2048
-      ssh_key_file: ".ssh/id_rsa"
-      system: "yes"
+  - name: AUTOSSH | Install package (EL9, EPEL 9)
+    ansible.builtin.dnf:
+      name: autossh
+      state: present
+    become: true
+    when: ansible_os_family == 'RedHat'
+    tags:
+      - autossh
+
+  - name: AUTOSSH | Install package (Alpine, community)
+    community.general.apk:
+      name: autossh
+      state: present
+    become: true
+    when: ansible_os_family == 'Alpine'
+    tags:
+      - autossh
+
+  - name: AUTOSSH | Create the dedicated tunnel user
+    ansible.builtin.user:
+      name: "{{ autossh_user }}"
       shell: "{{ autossh_user_shell }}"
-    when: option_create_user
-    become: yes
+      system: true
+    when: option_create_user | bool
+    become: true
     tags:
       - autossh
 
-  - name: AUTOSSH |  configure startup
-    template: src="{{ role_dir }}/templates/start/upstart.conf.j2" dest="/etc/init/{{ item.startup.name }}.conf"
-    when: item.startup is defined and item.startup.template is not defined and upstart_system == "upstart"
-    with_items: "{{ autossh_startup }}"
-    become: yes
+  - name: AUTOSSH | Resolve the tunnel target user
+    # first forward_host's user part ("remoteuser@remotehost" -> remoteuser);
+    # the tunnel key must be authorized for THIS account on the remote side
+    ansible.builtin.set_fact:
+      autossh_target_user: "{{ (autossh_forwarded_rules | default([]) | first).forward_host.split('@')[0] if (autossh_forwarded_rules | default([]) | length) > 0 else 'root' }}"
     tags:
       - autossh
 
-  - name: AUTOSSH |  configure startup
-    template: src="{{ role_dir }}/templates/start/systemd.conf.j2" dest="/etc/systemd/system/{{ item.startup.name }}.service" mode=0755
-    when: item.startup is defined and item.startup.template is not defined and upstart_system == "systemd"
-    with_items: "{{ autossh_startup }}"
-    become: yes
+  - name: AUTOSSH | Generate the tunnel keypair
+    ansible.builtin.command: "ssh-keygen -t ed25519 -N '' -f {{ autossh_key_path }}"
+    args:
+      creates: "{{ autossh_key_path }}"
+    become: true
     tags:
       - autossh
 
-  - name: AUTOSSH | Create /var/run/autossh
-    file: path="/var/run/autossh" state="directory" owner="{{ autossh_user }}" group="root"
-    become: yes
+  - name: AUTOSSH | Read the tunnel public key
+    ansible.builtin.command: "cat {{ autossh_key_path }}.pub"
+    changed_when: false
+    register: autossh_pubkey_raw
+    become: true
     tags:
       - autossh
 
-  - name: AUTOSSH |  Start and enable service
-    service: name="{{ item.startup.name }}" state="started" enabled="yes"
-    with_items: "{{ autossh_startup }}"
-    when: docker_test is not defined
-    become: yes
+  - name: AUTOSSH | Authorize the tunnel key for the target user
+    ansible.posix.authorized_key:
+      user: "{{ autossh_target_user }}"
+      key: "{{ autossh_pubkey_raw.stdout | trim }}"
+      state: present
+    become: true
+    tags:
+      - autossh
+
+  - name: AUTOSSH | Create /run/autossh
+    ansible.builtin.file:
+      path: /run/autossh
+      state: directory
+      owner: "{{ autossh_user }}"
+      group: root
+      mode: "u=rwx,g=rx,o=rx"
+    become: true
+    tags:
+      - autossh
+
+  - name: AUTOSSH | Configure the systemd tunnel unit(s)
+    ansible.builtin.template:
+      src: templates/start/systemd.conf.j2
+      dest: /etc/systemd/system/{{ item.startup.name }}.service
+      owner: root
+      group: root
+      mode: "u=rw,g=r,o=r"
+    loop: "{{ autossh_startup }}"
+    when:
+      - item.startup is defined
+      - ansible_service_mgr == 'systemd'
+    become: true
+    notify: AUTOSSH | daemon-reload
+    tags:
+      - autossh
+
+  - name: AUTOSSH | Make the tunnel key readable by the tunnel user
+    # the tunnel (systemd unit User= / openrc command_user) runs as the
+    # tunnel user — the private key must be readable by that account on
+    # every family (alpine adduser creates no matching group — 0600
+    # owner-only is enough)
+    ansible.builtin.file:
+      path: "{{ autossh_key_path }}"
+      owner: "{{ autossh_user }}"
+      mode: "u=rw,g=,o="
+    when: option_create_user | bool
+    become: true
+    tags:
+      - autossh
+
+  - name: AUTOSSH | Start and enable the tunnel service(s) (systemd)
+    ansible.builtin.service:
+      name: "{{ item.startup.name }}"
+      state: started
+      enabled: true
+    loop: "{{ autossh_startup }}"
+    when:
+      - docker_test is not defined
+      - item.startup is defined
+      - ansible_service_mgr == 'systemd'
+    become: true
+    tags:
+      - autossh
+
+  - name: AUTOSSH | Start the tunnel directly (alpine)
+    # deterministic direct start: openrc's start-stop-daemon passes the
+    # template's trailing empty arg verbatim and autossh dumps usage; this
+    # shell word-splits like a shell. pidfile-guarded for idempotence.
+    # files/autossh.openrc + rc-update provide boot persistence.
+    ansible.builtin.shell: |
+      export AUTOSSH_PORT=0
+      export AUTOSSH_PIDFILE={{ autossh_pidfile }}
+      export AUTOSSH_GATETIME={{ autossh_gatetime }}
+      export AUTOSSH_POLL={{ autossh_poll }}
+      if ! pgrep -f "autossh -f -i {{ autossh_key_path }}" >/dev/null; then
+        /usr/bin/autossh -f -i {{ autossh_key_path }} {{ autossh_ssh_opts }} {{ autossh_forwarded_rules_line }}
+      fi
+    args:
+      executable: /bin/bash
+    changed_when: false
+    when:
+      - docker_test is not defined
+      - ansible_service_mgr == 'openrc'
+    become: true
+    tags:
+      - autossh
+
+  - name: AUTOSSH | Register the tunnel for boot persistence (alpine)
+    ansible.builtin.command: rc-update add autossh default
+    changed_when: "'added' in rc_update_out.stdout | default('')"
+    failed_when: false
+    register: rc_update_out
+    when:
+      - docker_test is not defined
+      - ansible_service_mgr == 'openrc'
+    become: true
     tags:
       - autossh

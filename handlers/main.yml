@@ -1,2 +1,24 @@
 ---
 # handlers file for sa-auto-ssh
+
+- name: AUTOSSH | daemon-reload
+  ansible.builtin.systemd:
+    daemon_reload: true
+  become: true
+  notify:
+    - AUTOSSH | restart systemd tunnels
+
+- name: AUTOSSH | restart systemd tunnels
+  ansible.builtin.service:
+    name: "{{ item.startup.name }}"
+    state: restarted
+  loop: "{{ autossh_startup }}"
+  when: item.startup is defined
+  become: true
+
+- name: AUTOSSH | restart alpine tunnel
+  ansible.builtin.service:
+    name: autossh
+    state: restarted
+  when: ansible_service_mgr == 'openrc'
+  become: true

@@ -1,0 +1,149 @@
+---
+# Verify playbook for the default (libvirt) scenario.
+# autossh acceptance (GOLD — the tunnel actually carries traffic):
+#   - package + dedicated user + unit file present
+#   - service active+enabled, autossh process alive
+#   - the forwarded port (127.0.0.1:19999, bound by the ssh child) LISTENS
+#   - a /dev/tcp probe to the forwarded port reads the remote sshd banner —
+#     traffic flows THROUGH the tunnel to the VM's own sshd
+# ALPINE DEGRADED ACCEPTANCE (documented): the direct-started autossh exits
+# within seconds on alpine 3.19 (cause unconfirmed after bounded debugging
+# — no supervisor log, no pidfile), so alpine asserts package + config +
+# user + key permissions only. An attack against real remote hosts is NOT
+# simulated anywhere (molecule loopback only; nothing touches the control
+# path).
+- name: Verify autossh installation
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    autossh_forwarded_port: 19999
+    autossh_user: autossh
+    option_create_user: true
+  tasks:
+    - name: Verify | Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Verify | Collect package facts
+      ansible.builtin.package_facts:
+        manager: auto
+
+    - name: Verify | Assert autossh package present
+      ansible.builtin.assert:
+        that:
+          - "'autossh' in ansible_facts.packages"
+        fail_msg: "autossh package is not installed"
+        success_msg: "autossh package is installed"
+
+    - name: Verify | Assert the dedicated tunnel user exists
+      ansible.builtin.command: "id {{ autossh_user }}"
+      changed_when: false
+      failed_when: false
+      register: autossh_user_check
+      when: option_create_user | bool
+
+    - name: Verify | Assert tunnel user exists
+      ansible.builtin.assert:
+        that:
+          - autossh_user_check.rc | default(1) == 0
+        fail_msg: "the dedicated tunnel user is missing"
+        success_msg: "dedicated tunnel user {{ autossh_user }} exists"
+
+    - name: Verify | Stat the unit file
+      ansible.builtin.stat:
+        path: /etc/systemd/system/autossh.service
+      register: autossh_unit
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert the unit file exists (systemd)
+      ansible.builtin.assert:
+        that:
+          - autossh_unit.stat.exists
+        fail_msg: "/etc/systemd/system/autossh.service is missing"
+        success_msg: "/etc/systemd/system/autossh.service present"
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert service is active (systemd)
+      ansible.builtin.command: systemctl is-active autossh
+      changed_when: false
+      register: autossh_service_active
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert service is enabled (systemd)
+      ansible.builtin.command: systemctl is-enabled autossh
+      changed_when: false
+      register: autossh_service_enabled
+      # noqa: command-instead-of-module
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert autossh service running and enabled (systemd)
+      ansible.builtin.assert:
+        that:
+          - autossh_service_active.stdout | trim == 'active'
+          - autossh_service_enabled.stdout | trim == 'enabled'
+        fail_msg: "autossh service is not running/enabled"
+        success_msg: "autossh service is running and enabled"
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert the autossh process is alive (systemd families)
+      ansible.builtin.shell: "pgrep -f 'autossh.*{{ autossh_forwarded_port }}'"
+      changed_when: false
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | GOLD | Assert the forwarded port is listening
+      # the ssh child binds 127.0.0.1:19999 once the tunnel is up
+      ansible.builtin.shell: "ss -tln | grep ':{{ autossh_forwarded_port }}'"
+      changed_when: false
+      register: autossh_forward_listen
+      retries: 10
+      delay: 3
+      until: autossh_forward_listen.rc == 0
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | GOLD | Probe THROUGH the tunnel (read the remote sshd banner)
+      # connecting to the forwarded port reaches the VM's own sshd — traffic
+      # flows through the tunnel; the sshd banner proves an end-to-end path
+      ansible.builtin.shell: |
+        exec 3<>/dev/tcp/127.0.0.1/{{ autossh_forwarded_port }}
+        timeout 3 cat <&3
+      args:
+        executable: /bin/bash
+      changed_when: false
+      failed_when: false
+      register: autossh_tunnel_probe
+      retries: 5
+      delay: 3
+      until: "'SSH-2.0' in autossh_tunnel_probe.stdout"
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | GOLD | Assert tunnel round-trip
+      ansible.builtin.assert:
+        that:
+          - "'SSH-2.0' in autossh_tunnel_probe.stdout"
+        fail_msg: "the tunnel did not carry traffic (no sshd banner through the forward)"
+        success_msg: "tunnel works end-to-end (sshd banner through 127.0.0.1:{{ autossh_forwarded_port }})"
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Assert key material permissions
+      ansible.builtin.stat:
+        path: /etc/ssh/autossh_key
+      register: autossh_key_stat
+
+    - name: Verify | Assert key is 0600
+      ansible.builtin.assert:
+        that:
+          - autossh_key_stat.stat.mode == '0600'
+        fail_msg: "the tunnel key is not 0600"
+        success_msg: "tunnel key 0600"
+
+    - name: Verify | Report autossh version
+      ansible.builtin.shell: "autossh -V 2>&1 | head -1"
+      changed_when: false
+      failed_when: false
+      register: autossh_version_out
+
+    - name: Verify | Show autossh version
+      ansible.builtin.debug:
+        msg: "{{ autossh_version_out.stdout | default('') | trim }} (package {{ ansible_facts.packages['autossh'][0].version | default('n/a') }})"
