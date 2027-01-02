@@ -3,20 +3,82 @@
   hosts: all
 
   pre_tasks:
-    - debug: msg="Pre tasks section for {{ ansible_host }}"
+    - name: Wait for cloud-init to settle on freshly created boxes
+      # rockylinux/9 (box pilot) IS a cloud image — this settle is meaningful
+      # there; boxes without the cloud-init binary are tolerated; the ONLY
+      # failure is a hung cloud-init (timeout rc=124 = still running after
+      # 300s — refuse to converge into a half-booted box)
+      ansible.builtin.shell: |
+        if ! command -v cloud-init >/dev/null 2>&1; then
+          exit 0
+        fi
+        timeout 300 cloud-init status --wait
+        rc=$?
+        if [ "$rc" -eq 124 ]; then
+          echo "cloud-init still running after 300s — refusing to converge into a half-booted box" >&2
+          exit 1
+        fi
+        exit 0
+      changed_when: false
 
-    - name: set default facts
-      set_fact:
+    # cloud/docker images ship months-old package lists — refresh before the
+    # role runs. cache_valid_time keeps idempotence green. retries:
+    # unattended-upgrades often holds the dpkg lock on fresh boxes.
+    # NOTE: play has NO global become — the role escalates only per-task.
+    - name: Refresh apt package lists
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 86400
+      become: true
+      retries: 5
+      delay: 30
+      register: apt_refresh
+      until: apt_refresh is not failed
+      when: ansible_pkg_mgr == 'apt'
+
+    - name: Refresh dnf metadata
+      ansible.builtin.dnf:
+        update_cache: true
+      become: true
+      retries: 5
+      delay: 30
+      register: dnf_refresh
+      until: dnf_refresh is not failed
+      when: ansible_pkg_mgr == 'dnf'
+
+    - name: Refresh apk index
+      # apk reports changed on every index refresh — cache refresh is not a
+      # role change; report none to keep the idempotence step green
+      community.general.apk:
+        update_cache: true
+      become: true
+      changed_when: false
+      retries: 5
+      delay: 30
+      register: apk_refresh
+      until: apk_refresh is not failed
+      when: ansible_pkg_mgr == 'apk'
+
+    - name: Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Display pre-task message
+      ansible.builtin.debug:
+        msg: "Pre tasks section for {{ ansible_host }}"
+
+    - name: Set default facts
+      ansible.builtin.set_fact:
         remote_ip_address: "{{ ansible_host }}"
 
     - name: Include default vars
-      include_vars: "playbook_vars.yml"
+      ansible.builtin.include_vars:
+        file: "vars/playbook_vars.yml"
 
-  roles:
-     - {
-        role: "sa-auto-ssh"
-       }
+  tasks:
+    - name: Apply role under test
+      ansible.builtin.include_role:
+        name: "{{ role_under_test }}"
 
-#- name: Apply box play
-#  import_playbook: ../../playbook.yml
-
+  # - name: Apply box play
+  #   ansible.builtin.import_playbook: ../../playbook.yml
