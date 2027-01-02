@@ -1,6 +1,7 @@
 ---
 # tasks file for sa-auto-ssh
 
-  - include: __detect_init_system.yml
-
-  - include: tasks_auto_ssh.yml
+  - name: AUTOSSH | Load platform tasks
+    ansible.builtin.include_tasks: tasks_auto_ssh.yml
+    tags:
+      - autossh

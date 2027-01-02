@@ -1,0 +1,69 @@
+---
+- name: Converge
+  hosts: all
+
+  pre_tasks:
+    - name: Wait for cloud-init to settle on freshly created boxes
+      ansible.builtin.shell: |
+        if ! command -v cloud-init >/dev/null 2>&1; then
+          exit 0
+        fi
+        timeout 300 cloud-init status --wait
+        rc=$?
+        if [ "$rc" -eq 124 ]; then
+          echo "cloud-init still running after 300s — refusing to converge into a half-booted box" >&2
+          exit 1
+        fi
+        exit 0
+      changed_when: false
+
+    - name: Refresh apt package lists
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 86400
+      become: true
+      retries: 5
+      delay: 30
+      register: apt_refresh
+      until: apt_refresh is not failed
+      when: ansible_pkg_mgr == 'apt'
+
+    - name: Install openssh-server (the tunnel endpoint for the gold test)
+      # the autossh tunnel targets autossh@127.0.0.1:22 — the container needs
+      # its own sshd as the remote endpoint
+      ansible.builtin.apt:
+        name: openssh-server
+        state: present
+      become: true
+
+    - name: Ensure sshd is running
+      ansible.builtin.service:
+        name: ssh
+        state: started
+      become: true
+
+    - name: Display role under test
+      ansible.builtin.debug:
+        var: role_under_test
+
+    - name: Display pre-task message
+      ansible.builtin.debug:
+        msg: "Pre tasks section for {{ ansible_host }}"
+
+    - name: Set default facts
+      ansible.builtin.set_fact:
+        remote_ip_address: "{{ ansible_host }}"
+
+  tasks:
+    - name: Apply role under test
+      ansible.builtin.include_role:
+        name: "{{ role_under_test }}"
+      vars:
+        # GOLD in containers: geerlingguy images run sshd, so the loopback
+        # autossh tunnel (autossh@127.0.0.1, /32-safe) carries traffic
+        # in-container too
+        option_create_user: true
+        autossh_user: autossh
+        autossh_forwarded_rules:
+          - forward_line: "-NL 19999:127.0.0.1:22"
+            forward_host: "autossh@127.0.0.1"

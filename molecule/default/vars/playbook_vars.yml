@@ -1,0 +1,10 @@
+---
+# Role-under-test scenario overrides.
+# The molecule gold: a loopback tunnel — autossh@127.0.0.1 sshd on the VM
+# itself, forwarding 127.0.0.1:19999 -> 127.0.0.1:22. /32-scoped, loopback
+# only — nothing can hijack molecule's ssh.
+option_create_user: true
+autossh_user: autossh
+autossh_forwarded_rules:
+  - forward_line: "-NL 19999:127.0.0.1:22"
+    forward_host: "autossh@127.0.0.1"
