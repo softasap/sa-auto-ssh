@@ -1,6 +1,6 @@
 sa-auto-ssh
 ===========
-[![Build Status](https://github.com/softasap/sa-auto-ssh/workflows/CI/badge.svg?event=push)](https://github.com/softasap/sa-auto-ssh/workflows/CI)
+[![Build Status](https://github.com/softasap/sa-auto-ssh/workflows/CI/badge.svg?event=push)](https://github.com/softasap/sa-auto-ssh/actions?query=workflow%3ACI)
 
 
 Persistent ssh tunnels via autossh.
